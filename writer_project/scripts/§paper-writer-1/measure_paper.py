@@ -512,6 +512,11 @@ def main() -> int:
         if r.get("phase") != "measure":
             continue
         for c in r.get("chunks", []) or []:
+            # §citation-claim-faithfulness R2-T1: abstract 추가 덤프 (측정 축 재료).
+            #   writer 가 본 것과 동일 형식 = 240자 절단 (paper_section_writer.py:51-56).
+            #   순수 additive — axis 채점·생성 경로 무관.
+            _abs = (c.get("abstract") or "").strip()
+            _abs_snip = (_abs[:240] + "...") if len(_abs) > 240 else _abs
             chunks_dump.append({
                 "section": c.get("_section"),
                 "backend": c.get("_backend"),
@@ -520,6 +525,7 @@ def main() -> int:
                 "year": c.get("year"),
                 "venue": c.get("venue"),
                 "doi": c.get("doi"),
+                "abstract": _abs_snip,
             })
     dump_path = out_dir / "chunks_raw_dump.json"
     dump_path.write_text(json.dumps(
