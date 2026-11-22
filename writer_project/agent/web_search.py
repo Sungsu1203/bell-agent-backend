@@ -1807,7 +1807,8 @@ def _seed_refs_path() -> Path:
 
 
 def _load_and_hydrate_seeds(section_type: str,
-                            existing_chunks: Optional[list[dict]] = None) -> list[dict]:
+                            existing_chunks: Optional[list[dict]] = None,
+                            rejects: Optional[list[dict]] = None) -> list[dict]:
     """외부 seed reference 를 OA hydrate 하여 정규화 chunk list 로 반환한다 (STEP 1).
 
     동작:
@@ -1817,11 +1818,18 @@ def _load_and_hydrate_seeds(section_type: str,
          - 평시: section prefix 가 현 section_type slug 과 매칭되는 'core' 항목.
            'context' 항목은 SEED_INCLUDE_CONTEXT=1 일 때만 포함.
       3. 각 seed: fetch_key.title 로 openalex_search 호출 → top-1 회수.
-      4. verify: verify_labels.doi 가 있으면 회수 chunk.doi 와 대조.
-         불일치/미회수 → 로그 남기고 skip (catch 70: 조용히 버리지 말 것).
-         doi 라벨이 없으면(law review/KCI/classics) title-only → verify 생략 + 채택.
-      5. 정규화 {title,authors,year,venue,doi,abstract,_backend='openalex'}.
+      4. verify: 3단 폴백, 하나라도 통과하면 채택 (전부 실패 → 로그 + skip, catch 70).
+         (1) doi-match   — verify_labels.doi 가 있고 회수 chunk.doi 와 일치
+         (2) arxiv-match — verify_labels.arxiv 가 있고 회수 doi 10.48550/arxiv.<id> 와 일치
+         (3) title-jaccard — seed 제목 vs 회수 제목 토큰 jaccard ≥ 0.8
+         doi/arxiv 라벨이 없으면(law review/KCI/classics) (3) 만 적용 — 검증 생략이 아니다.
+      5. 정규화 {title,authors,year,venue,doi,abstract,_backend='openalex',
+         _review={origin='seed', seed_id, verify=<통과 단계>, uri, domain}}.
       6. dedup: existing_chunks 또는 이미 채택된 seed 와 doi 중복 시 skip.
+
+    rejects 가 주어지면 채택되지 않은 seed 를 {seed_id,title,reason,detail} 로 append 한다
+    (reason = no-title / oa-error / not-retrieved / verification-failed / duplicate-doi).
+    반환값(채택 chunk list)은 rejects 유무와 무관하게 동일.
 
     호출 배선(paper_section_fetch 삽입)은 STEP 2. 본 함수는 정의만 — 부작용으로
     all_chunks 를 건드리지 않는다 (순수 함수, 반환만).
@@ -1869,11 +1877,18 @@ def _load_and_hydrate_seeds(section_type: str,
             seen_doi.add(d)
 
     out: list[dict] = []
+
+    def _reject(sid: str, title: str, reason: str, detail: str = "") -> None:
+        # 인용 검토 정보 보존: 채택되지 않은 seed 를 호출부로 전달 (로그와 별개 경로)
+        if rejects is not None:
+            rejects.append({"seed_id": sid, "title": title, "reason": reason, "detail": detail})
+
     for r in candidates:
         sid = r.get("id") or "(no-id)"
         title = ((r.get("fetch_key") or {}).get("title") or r.get("title") or "").strip()
         if not title:
             logger.warning("[seed][%s] fetch_key.title 없음 → skip", sid)
+            _reject(sid, title, "no-title")
             continue
 
         # ── 3. OA hydrate by title ──
@@ -1881,10 +1896,12 @@ def _load_and_hydrate_seeds(section_type: str,
             res = openalex_search(title)
         except Exception as e:
             logger.warning("[seed][%s] openalex_search 예외 → skip: %s", sid, e)
+            _reject(sid, title, "oa-error", str(e)[:200])
             continue
         chunks = (res or {}).get("chunks") or []
         if not chunks:
             logger.warning("[seed][%s] 미회수(0 chunk) → skip (title=%r)", sid, title[:60])
+            _reject(sid, title, "not-retrieved")
             continue
         top = chunks[0]
         got_doi = (top.get("doi") or "").strip()
@@ -1921,6 +1938,7 @@ def _load_and_hydrate_seeds(section_type: str,
         if verify_state is None:
             logger.warning("[seed][%s] verify 3단 전부 실패 → skip [%s] (got_title=%r)",
                            sid, "; ".join(fails), (top.get("title") or "")[:50])
+            _reject(sid, title, "verification-failed", "; ".join(fails))
             continue
         logger.info("[seed][%s] verify 통과 (%s) got_doi=%s", sid, verify_state, got_doi or "(none)")
 
@@ -1928,6 +1946,7 @@ def _load_and_hydrate_seeds(section_type: str,
         dkey = got_doi.lower()
         if dkey and dkey in seen_doi:
             logger.info("[seed][%s] doi 중복 → skip (doi=%s)", sid, got_doi)
+            _reject(sid, title, "duplicate-doi", got_doi)
             continue
         if dkey:
             seen_doi.add(dkey)
@@ -1941,6 +1960,10 @@ def _load_and_hydrate_seeds(section_type: str,
             "doi": got_doi or None,
             "abstract": top.get("abstract") or "",
             "_backend": "openalex",
+            # 인용 검토 정보 보존: 검증 이력. 최상위 uri/domain 은 기존대로 싣지 않는다
+            # (집계 로직 영향 0) — 사이드카 기록 전용 하위 dict.
+            "_review": {"origin": "seed", "seed_id": sid, "verify": verify_state,
+                        "uri": top.get("uri"), "domain": top.get("domain")},
         }
         logger.info("[seed][%s] 채택 (%s) doi=%s title=%r",
                     sid, verify_state, got_doi or "(none)", norm["title"][:60])
@@ -1985,11 +2008,14 @@ def _apply_venue_overrides(chunks: list[dict]) -> int:
     return n
 
 
-def paper_section_fetch(topic: str, section_type: str) -> list[dict]:
+def paper_section_fetch(topic: str, section_type: str,
+                        seed_rejects: Optional[list[dict]] = None) -> list[dict]:
     """paper mode 전용 section-aware fan-out (catch 66: OA primary + SS secondary + vertex filter).
 
     Returns: chunks list with 5 신규 필드 (authors / year / venue / doi / abstract).
     각 chunk 는 backend 식별을 위해 `_backend` 키도 갖는다.
+    각 chunk 의 `_review` = 검증 이력 (seed: 통과 단계 / 일반 검색: 'not-verified').
+    seed_rejects 가 주어지면 채택되지 않은 seed 를 append (_load_and_hydrate_seeds 참조).
     """
     from tools.web_rag.openalex import openalex_search
     from tools.web_rag.semantic_scholar import semantic_scholar_search
@@ -2004,7 +2030,8 @@ def paper_section_fetch(topic: str, section_type: str) -> list[dict]:
     # seed chunk 는 _backend='openalex' 로 태깅되어 axis3 학술 분자에 포함.
     # dedup 은 existing_chunks(=현 all_chunks) 의 doi 기준 (STEP 1 로직 재사용).
     try:
-        seeds = _load_and_hydrate_seeds(section_type, existing_chunks=all_chunks)
+        seeds = _load_and_hydrate_seeds(section_type, existing_chunks=all_chunks,
+                                        rejects=seed_rejects)
         all_chunks.extend(seeds)
         if seeds:
             logger.info("[paper_section_fetch] seed 선주입 %d건 합류 (section=%s)",
@@ -2030,6 +2057,7 @@ def paper_section_fetch(topic: str, section_type: str) -> list[dict]:
         for ch in (r or {}).get("chunks", []) or []:
             ch2 = dict(ch)
             ch2["_backend"] = backend
+            ch2["_review"] = {"origin": "search", "verify": "not-verified"}
             all_chunks.append(ch2)
 
     # ── 단일 클린징 지점: seed + 일반 chunk 전부 (회귀 확인용 before/after 1건) ──

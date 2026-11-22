@@ -157,6 +157,9 @@ from agent.paper_section_writer import (  # noqa: E402
     build_apa_references,
     attach_references_footer,
 )
+from agent.paper_citation_review import (  # noqa: E402
+    classify_citations, build_refs_sidecar, render_review_md,
+)
 
 SECTION_WORD_GUIDE = {
     "Introduction": (800, 1200),
@@ -241,6 +244,7 @@ def _run_one_paper(topic: str, sections: list[str]) -> dict:
     outline = _build_outline(sections)
     section_bodies: list[str] = []
     section_chunks_all: list[dict] = []
+    seed_rejects_all: list[dict] = []   # 인용 검토: 채택되지 않은 seed (사이드카 _review)
     per_section: dict[str, dict] = {}
     stage_times: dict[str, float] = {}
     t0 = time.monotonic()
@@ -251,7 +255,9 @@ def _run_one_paper(topic: str, sections: list[str]) -> dict:
         # fetch
         _stage(fetch_stage, 14, f"section {i} ({section}) fetch start")
         tf = time.monotonic()
-        chunks = paper_section_fetch(topic, section)
+        _rej: list[dict] = []
+        chunks = paper_section_fetch(topic, section, seed_rejects=_rej)
+        seed_rejects_all.extend({**r, "section": section} for r in _rej)
         stage_times[f"fetch_{section}"] = round(time.monotonic() - tf, 2)
         # catch 80: extend 直前 = 이전 섹션들 누적 길이 = 이 섹션의 글로벌 오프셋
         cite_offset = len(section_chunks_all)
@@ -301,6 +307,7 @@ def _run_one_paper(topic: str, sections: list[str]) -> dict:
         "per_section": per_section,
         "chunks": section_chunks_all,
         "apa_lines": apa_lines,
+        "seed_rejects": seed_rejects_all,
         "elapsed_sec": round(elapsed, 2),
         "stage_times": stage_times,
     }
@@ -406,6 +413,23 @@ def _save_md_docx(result: dict, output_dir: Path, ts: str) -> dict:
 
     _stage(12, 14, f".md write → {md_path.name}")
     md_path.write_text(result["paper_full"], encoding="utf-8")
+
+    # 인용 검토 정보 보존: 사이드카(.refs.json) + 검토 md(.review.md). 논문 본문은 불변.
+    #   '인용' = 마커 존재일 뿐 주장 뒷받침 판정 아님 (paper_citation_review 모듈 docstring).
+    refs_path = md_path.with_suffix(".refs.json")
+    review_path = md_path.with_suffix(".review.md")
+    try:
+        _cls = classify_citations(
+            result["section_bodies"],
+            [result["per_section"][s]["chunks_count"] for s in result["sections"]],
+            result["sections"])
+        _side = build_refs_sidecar(result["chunks"], result["apa_lines"], _cls,
+                                   result.get("seed_rejects"))
+        refs_path.write_text(json.dumps(_side, ensure_ascii=False, indent=2), encoding="utf-8")
+        review_path.write_text(render_review_md(_side, md_path.name), encoding="utf-8")
+        print(f"  [citation-review] {_cls['counts']} → {refs_path.name}, {review_path.name}", flush=True)
+    except Exception as e:   # 본문 산출은 이미 저장됨 — 검토 파일 실패는 보고만 (조용히 넘기지 않음)
+        logger.error("[citation-review] 사이드카/검토 md 생성 실패: %s", e)
 
     _stage(13, 14, f".docx write → {docx_path.name}")
     docx_size = 0

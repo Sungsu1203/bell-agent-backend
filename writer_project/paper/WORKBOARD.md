@@ -2,7 +2,7 @@
 
 > 활성 트랙·후보·결정 기록만. **종결된 catch는 여기 아님 → `README-dev-§14.md`(아카이브)로.**
 > 운영 상수·규칙(토픽/venv/커밋/vertex)은 `CLAUDE.md`.
-> 최종 업데이트: 2026-11-01
+> 최종 업데이트: 2026-11-22
 
 ---
 
@@ -95,6 +95,36 @@ catch 86(writer temp=0.3 비결정론 → 렌더 byte 회귀검증 대신 입력
      (OA 한국어 색인 3,281,838건 · ko+trademark **405~417건** 확인됨 → KCI 없이도 상당 부분 덮일 가능성).
      V1 에서 기준 논문을 고르지 못한 사유 = 레포가 아는 국내 논문 2편이 **둘 다 OA 에 있어** 대조군이 없었다.
 
+0-d. **인용 검토 정보 보존** — 2026-11-22 적용 (`CC_PROMPT_citation-review-info.md`, 유료 0)
+   - **적용**: 참고문헌마다 검증 이력 + 본문 인용 상태를 산출물 옆에 남긴다.
+     `paper_*.refs.json`(사이드카 — research-pipeline `.refs.json` 키 6개 재사용 + 필드 추가, 예약 키 `_review`) ·
+     `paper_*.review.md`(검토용 3묶음: 본문 인용 / 미인용 수집 문헌 / 확인 불가). **논문 본문 `.md`·`.docx` 불변.**
+     코드 = `agent/paper_citation_review.py`(신규) · `web_search.py`(seed `_review`, 일반 검색 `not-verified`,
+     채택되지 않은 seed 를 `seed_rejects` 로 전달) · `measure_paper.py`(사이드카·검토 md 저장).
+   - 검증 상태 = 지금 계산하는 것만: `doi-match` / `arxiv-match` / `title-jaccard` / `not-verified`(일반 검색).
+     "검증 실패" seed 는 참고문헌에 들어가지 않으므로 `_review.seed_rejected` 에만 남는다.
+     B4 `doi.org` 통과는 검증 상태가 아닌 별도 사실 필드(`domain_doi_org`).
+   - **🔴 이 작업이 해결하지 않는 것 — "인용 신뢰성 해결"로 읽지 말 것.**
+     (1) writer LLM 이 왜 그 문헌을 골랐는지 (2) 초록 240자가 그 주장을 뒷받침하기에 충분한지
+     (3) **"본문에 인용됨" ≠ "그 문헌이 주장을 뒷받침함"** — '인용' 은 해석 가능한 `[[N]]` 마커의 존재만 뜻한다.
+     writer 프롬프트·수집 필터·채택 논문은 무변경.
+   - **기존 산출물 3분류 (기존 산출물로 확인, 89건 기준)**:
+     | 산출물 | 인용 | 미인용 | 확인 불가 | 해석 불가 표기 |
+     |---|---|---|---|---|
+     | 07-10 `paper_*_20260710_132826` (catch 84 이전) | 9 | 55 | 25 | 19 |
+     | 07-14 `run_newbase` (catch 84 이후) | 48 | 41 | 0 | 0 |
+     | 07-14 `run_objstab` | 53 | 36 | 0 | 0 |
+     | 07-14 `paper_diversity_after_prompt` | 43 | 46 | 0 | 0 |
+     07-14 3건의 섹션 경계는 측정 JSON 이 없어 **07-10 섹션 문헌 수(15/18/20/19/17)를 적용 — 추정**
+     (근거: 참고문헌 89줄이 07-10 과 byte 동일, 정본 마커의 섹션 범위 밖 0건).
+     newbase 48·objstab 53 은 catch 84 기록(고유 48~53)과 일치. 슬롯 기준이라 위 0번의 논문 기준 30~38% 와는 다른 지표.
+   - **이월 (기록만, 수정 금지 결정 2026-11-22)**: 🔴 **모양이 틀린 마커는 catch 81 제거 처리를 빠져나가
+     이전 섹션 인용이 유출되는 통로다.** `paper_section_writer.py:66` 은 정본 `\[\[\d+\]\]` 만 지운다 →
+     `[[2], [7]]` 같은 표기는 previous_sections 에 남아 다음 섹션 writer 가 복사할 수 있다.
+     07-10 실례: 섹션 2~5 의 비정본 표기가 Introduction 의 쌍(`[[2], [7]]`·`[[2], [9]]`·`[[11], [14]]`)을 반복
+     (복사로 추정). catch 84 프롬프트 표준화 이후 산출물 3건에서는 비정본 0건이라 현재 노출은 없음.
+     처방 방향은 하류 정규식 확대가 아니라 상류(CLAUDE.md §7 "하류 봉합 금지")에서 정한다.
+
 1. **venue 부정합/predatory 판별** — 품질 축. 예: SS Anita(2024) 제목↔저널 불일치
    (상표법 논문인데 venue=`African J of Biological Sci`). 리뷰어가 즉시 잡는 신뢰도 사고 = doi보다 高임팩트.
    존재 판정 아니라 **의미 정합**(제목↔저널 매칭) → embedding/LLM 필요. axis1(존재·결정론·무료) 계약 밖, 규모 큼.
@@ -122,4 +152,4 @@ catch 86(writer temp=0.3 비결정론 → 렌더 byte 회귀검증 대신 입력
 - [ ] `NEXT_SESSION_20260710_axis1-OA충전-close.md` → archive/삭제 (convention: 일회성).
 - [ ] baseline **89**·라인 `:22` 정정이 `CLAUDE.md`·아카이브에 반영됐는지 확인(stale 77 재유입 방지).
 - [ ] KCI 커버리지(윤선희 계열): 결손 누적 시에만 별 트랙 재검토. 현재 1건 = 수동 override로 처리 완료, 착수 안 함.
-- [ ] `measure_paper.py` abstract-dump hunk(`@@ -505/-513`, `_abs_snip` 3줄) → §citation-claim-faithfulness 트랙으로 분리 커밋. 현재 worktree unstaged 보존(topic-unify Phase 1 커밋서 제외됨).
+- [x] `measure_paper.py` abstract-dump hunk(`_abs_snip`) → 분리 커밋 완료 `647d354f` (2026-11-22, 07-10 런이 사용한 코드·출력 전용).
